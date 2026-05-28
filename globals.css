@@ -1,0 +1,339 @@
+'use client';
+
+import { useQuery } from '@tanstack/react-query';
+import { publicClient } from '@/lib/viem';
+import { ERC20_ABI } from '@/lib/abis';
+import { useImportedTokens } from './useImportedTokens';
+import { VISIBLE_TOKENS, isKnownToken } from '@/config/tokens';
+import { estimateTokenLiquidity } from '@/lib/liquidity';
+
+export type DiscoveredToken = {
+  address: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  logo?: string;
+  raw: bigint;
+  formatted: string;
+  balanceNum: number;
+  isImported?: boolean;
+  isKnown?: boolean;
+  liquidityUsd?: number;
+  lowLiquidity?: boolean;
+};
+
+const WORLDSCAN_API = 'https://api.worldscan.org/api';
+const ALCHEMY_KEY = process.env.NEXT_PUBLIC_ALCHEMY_KEY || '';
+const ALCHEMY_URL = ALCHEMY_KEY
+  ? `https://worldchain-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}`
+  : '';
+
+// Filtro de liquidez DESACTIVADO por ahora (era demasiado agresivo)
+// Si querés activarlo, cambiar a un valor mayor a 0
+const MIN_LIQUIDITY_USD = 0;
+
+function formatBalance(raw: bigint, decimals: number) {
+  const divisor = BigInt(10) ** BigInt(decimals);
+  const whole = raw / divisor;
+  const frac = raw % divisor;
+  const fracStr = frac.toString().padStart(decimals, '0').slice(0, 6);
+  const formatted = `${whole.toString()}.${fracStr}`;
+  return { formatted, balanceNum: parseFloat(formatted) };
+}
+
+async function readTokenBalance(walletAddress: string, tokenAddress: string): Promise<bigint | null> {
+  try {
+    return (await publicClient.readContract({
+      address: tokenAddress as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: 'balanceOf',
+      args: [walletAddress as `0x${string}`],
+    })) as bigint;
+  } catch {
+    return null;
+  }
+}
+
+// Tokens curados (WLD, USDC, WETH, NXCH): SIEMPRE visibles, sin filtro
+// Usa multicall: lee TODOS los balances en UNA sola petición RPC.
+// Esto evita el rate-limit (429) que dejaba todos los saldos en 0.
+async function fetchKnownTokens(walletAddress: string): Promise<DiscoveredToken[]> {
+  let balances: bigint[] = [];
+  try {
+    const results = await publicClient.multicall({
+      contracts: VISIBLE_TOKENS.map((token) => ({
+        address: token.address as `0x${string}`,
+        abi: ERC20_ABI,
+        functionName: 'balanceOf',
+        args: [walletAddress as `0x${string}`],
+      })),
+      allowFailure: true,
+    });
+    balances = results.map((r) =>
+      r.status === 'success' ? (r.result as bigint) : 0n
+    );
+  } catch (err) {
+    console.warn('[NexChain] multicall balances falló, usando ceros:', err);
+    balances = VISIBLE_TOKENS.map(() => 0n);
+  }
+
+  return VISIBLE_TOKENS.map((token, i) => {
+    const balance = balances[i] ?? 0n;
+    const { formatted, balanceNum } = formatBalance(balance, token.decimals);
+    return {
+      address: token.address.toLowerCase(),
+      symbol: token.symbol,
+      name: token.name,
+      decimals: token.decimals,
+      logo: token.logo || undefined,
+      raw: balance,
+      formatted,
+      balanceNum,
+      isKnown: true,
+    };
+  });
+}
+
+// Auto-descubiertos por Worldscan (CON filtro de liquidez)
+async function fetchFromWorldscan(walletAddress: string): Promise<DiscoveredToken[]> {
+  try {
+    const url = `${WORLDSCAN_API}?module=account&action=tokentx&address=${walletAddress}&page=1&offset=200&sort=desc`;
+    const res = await fetch(url);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const txs = data?.result;
+    if (!Array.isArray(txs)) return [];
+
+    const tokenMap = new Map<string, { symbol: string; name: string; decimals: number }>();
+    for (const tx of txs) {
+      const addr = (tx.contractAddress || '').toLowerCase();
+      if (!addr || addr.length !== 42) continue;
+      if (isKnownToken(addr)) continue; // skip si ya esta curado
+      if (!tokenMap.has(addr)) {
+        tokenMap.set(addr, {
+          symbol: tx.tokenSymbol || '?',
+          name: tx.tokenName || tx.tokenSymbol || '?',
+          decimals: parseInt(tx.tokenDecimal || '18'),
+        });
+      }
+    }
+
+    const results: DiscoveredToken[] = [];
+    const entries = Array.from(tokenMap.entries()).slice(0, 15);
+    await Promise.all(
+      entries.map(async ([addr, meta]) => {
+        const balance = await readTokenBalance(walletAddress, addr);
+        if (balance === null || balance === 0n) return;
+
+        // (filtro de liquidez removido por performance)
+
+        const { formatted, balanceNum } = formatBalance(balance, meta.decimals);
+        results.push({
+          address: addr,
+          symbol: meta.symbol,
+          name: meta.name,
+          decimals: meta.decimals,
+          raw: balance,
+          formatted,
+          balanceNum,
+        });
+      })
+    );
+    return results;
+  } catch (err) {
+    console.error('Worldscan error:', err);
+    return [];
+  }
+}
+
+// Auto-descubiertos por Alchemy (CON filtro de liquidez)
+async function fetchFromAlchemy(walletAddress: string): Promise<DiscoveredToken[]> {
+  if (!ALCHEMY_URL) return [];
+  try {
+    const balRes = await fetch(ALCHEMY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'alchemy_getTokenBalances',
+        params: [walletAddress, 'erc20'],
+      }),
+    });
+    if (!balRes.ok) return [];
+    const balData = await balRes.json();
+    const raw = balData?.result?.tokenBalances || [];
+    const nonZero = raw.filter((b: any) => {
+      if (!b.tokenBalance) return false;
+      try { return BigInt(b.tokenBalance) > 0n; } catch { return false; }
+    });
+    if (nonZero.length === 0) return [];
+
+    // Skip tokens conocidos (ya los maneja fetchKnownTokens)
+    const filtered = nonZero.filter((b: any) => !isKnownToken(b.contractAddress));
+    const limited = filtered.slice(0, 20);
+
+    const metaResults = await Promise.all(
+      limited.map(async (b: any) => {
+        try {
+          const r = await fetch(ALCHEMY_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'alchemy_getTokenMetadata',
+              params: [b.contractAddress],
+            }),
+          });
+          const data = await r.json();
+          return { address: b.contractAddress, raw: b.tokenBalance, meta: data?.result };
+        } catch { return null; }
+      })
+    );
+
+    const tokens: DiscoveredToken[] = [];
+    await Promise.all(
+      metaResults.map(async (m) => {
+        if (!m || !m.meta || !m.meta.symbol) return;
+
+        try {
+          const rawBig = BigInt(m.raw);
+          const decimals = m.meta.decimals ?? 18;
+          const { formatted, balanceNum } = formatBalance(rawBig, decimals);
+          tokens.push({
+            address: m.address,
+            symbol: m.meta.symbol,
+            name: m.meta.name || m.meta.symbol,
+            decimals,
+            logo: m.meta.logo || undefined,
+            raw: rawBig,
+            formatted,
+            balanceNum,
+          });
+        } catch {}
+      })
+    );
+    return tokens;
+  } catch (err) {
+    console.error('Alchemy error:', err);
+    return [];
+  }
+}
+
+// Tokens importados manualmente: SIEMPRE visibles, con su logo personalizado
+async function fetchImportedTokens(
+  walletAddress: string,
+  importedMeta: { address: string; logo?: string }[]
+): Promise<DiscoveredToken[]> {
+  if (importedMeta.length === 0) return [];
+  const results: DiscoveredToken[] = [];
+  await Promise.all(
+    importedMeta.map(async ({ address: addr, logo }) => {
+      // Skip si ya es un token conocido
+      if (isKnownToken(addr)) return;
+
+      try {
+        const [balance, decimals, symbol, name] = await Promise.all([
+          publicClient.readContract({
+            address: addr as `0x${string}`, abi: ERC20_ABI, functionName: 'balanceOf',
+            args: [walletAddress as `0x${string}`],
+          }) as Promise<bigint>,
+          publicClient.readContract({
+            address: addr as `0x${string}`, abi: ERC20_ABI, functionName: 'decimals',
+          }) as Promise<number>,
+          publicClient.readContract({
+            address: addr as `0x${string}`, abi: ERC20_ABI, functionName: 'symbol',
+          }) as Promise<string>,
+          publicClient.readContract({
+            address: addr as `0x${string}`, abi: ERC20_ABI, functionName: 'name',
+          }).catch(() => '') as Promise<string>,
+        ]);
+
+        // (liquidez removida por performance)
+
+        const { formatted, balanceNum } = formatBalance(balance, decimals);
+        results.push({
+          address: addr.toLowerCase(),
+          symbol: symbol || '?',
+          name: name || symbol || '?',
+          decimals,
+          logo: logo || undefined,
+          raw: balance,
+          formatted,
+          balanceNum,
+          isImported: true,
+        });
+      } catch (err) {
+        console.error(`Error importing token ${addr}:`, err);
+      }
+    })
+  );
+  return results;
+}
+
+export function useAllTokenBalances(walletAddress: string | null) {
+  const { imported, importedMeta } = useImportedTokens();
+
+  return useQuery({
+    queryKey: ['balances-v7', walletAddress, imported.join(',')],
+    queryFn: async (): Promise<DiscoveredToken[]> => {
+      if (!walletAddress) return [];
+
+      // allSettled: si Alchemy/Worldscan/importados fallan, los tokens
+      // conocidos (curados) igual se muestran. Antes un fallo tumbaba todo.
+      const settled = await Promise.allSettled([
+        fetchKnownTokens(walletAddress),
+        fetchFromAlchemy(walletAddress),
+        fetchFromWorldscan(walletAddress),
+        fetchImportedTokens(walletAddress, importedMeta),
+      ]);
+
+      const [knownTokens, alchemyTokens, worldscanTokens, importedTokens] =
+        settled.map((s) =>
+          s.status === 'fulfilled' ? s.value : []
+        ) as [
+          DiscoveredToken[],
+          DiscoveredToken[],
+          DiscoveredToken[],
+          DiscoveredToken[]
+        ];
+
+      // Combinar todos por address (prioridad: known > alchemy > worldscan)
+      const byAddr = new Map<string, DiscoveredToken>();
+
+      for (const t of worldscanTokens) {
+        byAddr.set(t.address.toLowerCase(), t);
+      }
+      for (const t of alchemyTokens) {
+        const ex = byAddr.get(t.address.toLowerCase());
+        if (ex) {
+          if (!ex.logo && t.logo) ex.logo = t.logo;
+        } else {
+          byAddr.set(t.address.toLowerCase(), t);
+        }
+      }
+      // Known tokens al final = sobreescriben todo (con logos correctos)
+      for (const t of knownTokens) {
+        byAddr.set(t.address.toLowerCase(), t);
+      }
+      // Importados se agregan (si ya existe, marcamos como importado y traemos logo)
+      for (const t of importedTokens) {
+        const ex = byAddr.get(t.address.toLowerCase());
+        if (ex) {
+          ex.isImported = true;
+          ex.lowLiquidity = t.lowLiquidity;
+          ex.liquidityUsd = t.liquidityUsd;
+          if (t.logo) ex.logo = t.logo;  // FIX: el logo personalizado del usuario tiene prioridad
+        } else {
+          byAddr.set(t.address.toLowerCase(), t);
+        }
+      }
+
+      return Array.from(byAddr.values()).sort((a, b) => b.balanceNum - a.balanceNum);
+    },
+    enabled: !!walletAddress,
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}

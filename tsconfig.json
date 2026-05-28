@@ -1,0 +1,6 @@
+NEXT_PUBLIC_APP_ID=app_20c80a62293853c3f98455b3017d5e6c
+
+# (RECOMENDADO) API key gratis de Alchemy para un RPC dedicado sin rate-limit.
+# Sacalo en https://dashboard.alchemy.com -> Create App -> World Chain Mainnet.
+# Sin esto, la app usa el RPC público (que a veces da error 429 y no carga saldos).
+NEXT_PUBLIC_ALCHEMY_KEY=
